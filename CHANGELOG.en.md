@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.2
+
+- On macOS, the Add app dialog now accepts `.app` bundles and standalone executables.
+  When you choose a bundle, the client finds the process name for the routing rule.
+- On Mac, you can also enter process names or executable paths manually, one per line.
+  Executables without a file extension are supported.
+
 ## 0.9.1
 
 - macOS: autostart. Settings → Start at macOS login - the app starts in the menu bar without

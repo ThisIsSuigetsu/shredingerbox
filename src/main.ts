@@ -34,7 +34,7 @@ interface Settings {
   general: { autoconnect: boolean; close_to_tray: boolean; clipboard_offer: boolean; check_updates: boolean; theme: Theme; language: LangSetting };
   seen_version: string | null;
 }
-interface Status { running: boolean; mode: Mode; server: string | null; api_port: number; secret: string; elevated: boolean; windows: boolean; tun: boolean; portable: boolean; auto: boolean; autostart: boolean }
+interface Status { running: boolean; mode: Mode; server: string | null; api_port: number; secret: string; elevated: boolean; windows: boolean; macos: boolean; tun: boolean; portable: boolean; auto: boolean; autostart: boolean }
 interface Preset { id: string; title: string; domains: string[] }
 interface Ping { id: string; ms: number | null; udp: boolean; via_vpn: boolean }
 interface Proc { name: string; exe: string }
@@ -234,6 +234,10 @@ const subName = (sub: Subscription) => (sub.name === "Подписка" || sub.n
 function normalizeExe(line: string): string | null {
   let s = line.trim().replace(/^["']+|["']+$/g, "");
   if (!s) return null;
+  if (st.status?.macos) {
+    const name = s.split("/").pop();
+    return name && name !== "." && name !== ".." && !/\.app$/i.test(name) ? name : null;
+  }
   s = s.split(/[\\/]/).pop()!.trim();
   if (!s) return null;
   if (!/\.exe$/i.test(s)) s += ".exe";
@@ -246,7 +250,7 @@ function manualStats(m: { list: AppList; text: string }): { add: string[]; dup: 
   const seen = new Set<string>();
   const add: string[] = [];
   let dup = 0;
-  for (const part of m.text.split(/[\r\n,;]+/)) {
+  for (const part of m.text.split(st.status?.macos ? /[\r\n]+/ : /[\r\n,;]+/)) {
     const exe = normalizeExe(part);
     if (!exe) continue;
     const key = exe.toLowerCase();
@@ -915,15 +919,16 @@ function modalView(): string {
       <div class="modal-foot"><span class="grow"></span><button class="btn-accent" type="submit" ${m.busy ? "disabled" : ""}>${m.busy ? t("Загружаю…") : t("Добавить")}</button></div>
     </form>`;
   } else if (m.kind === "add-app") {
+    const mac = st.status?.macos;
     const existing = new Set(st.settings!.rules[m.list].map((a) => a.exe.toLowerCase()));
     const tabs = `<div class="seg inset" role="tablist" aria-label="${t("Способ добавления")}" style="align-self:flex-start">
-        <button role="tab" aria-selected="${m.tab === "running"}" class="${m.tab === "running" ? "on" : ""}" data-action="app-tab" data-tab="running">${t("Запущенные")}</button>
+        <button role="tab" aria-selected="${m.tab === "running"}" class="${m.tab === "running" ? "on" : ""}" data-action="app-tab" data-tab="running">${t(mac ? "Файлы" : "Запущенные")}</button>
         <button role="tab" aria-selected="${m.tab === "manual"}" class="${m.tab === "manual" ? "on" : ""}" data-action="app-tab" data-tab="manual">${t("Вписать вручную")}</button>
       </div>`;
     let content: string;
     if (m.tab === "manual") {
-      content = `<label for="exe-list" class="muted" style="font-size:13px;line-height:1.5">${t("По одному на строку: {a}, просто {b} или полный путь к файлу. Можно вставить сразу целый список.", { a: `<span class="mono">Discord.exe</span>`, b: `<span class="mono">discord</span>` })}</label>
-        <textarea id="exe-list" class="field mono" style="height:180px" data-input="exe-list" placeholder="Discord.exe&#10;Telegram.exe&#10;chrome" spellcheck="false">${esc(m.text)}</textarea>
+      content = `<label for="exe-list" class="muted" style="font-size:13px;line-height:1.5">${mac ? t("Введи имя процесса или путь к исполняемому файлу, по одному на строку. Для выбора .app открой вкладку «Файлы».") : t("По одному на строку: {a}, просто {b} или полный путь к файлу. Можно вставить сразу целый список.", { a: `<span class="mono">Discord.exe</span>`, b: `<span class="mono">discord</span>` })}</label>
+        <textarea id="exe-list" class="field mono" style="height:180px" data-input="exe-list" placeholder="${mac ? "Discord&#10;Google Chrome&#10;/usr/bin/ssh" : "Discord.exe&#10;Telegram.exe&#10;chrome"}" spellcheck="false">${esc(m.text)}</textarea>
         <div class="muted" style="font-size:12px" id="exe-stats">${statsText(manualStats(m))}</div>`;
     } else {
       const all = [...m.manual, ...m.procs.filter((p) => !m.manual.some((x) => x.exe === p.exe))];
@@ -936,14 +941,14 @@ function modalView(): string {
                 <span class="n">${esc(p.name)} <small>· ${esc(p.exe)}${added ? " · " + t("уже в списке") : ""}</small></span>
                 <input id="p${i}" type="checkbox" data-change="pick" data-exe="${esc(p.exe)}" ${added || m.picked.has(p.exe) ? "checked" : ""} ${added ? "disabled" : ""} /></label>`;
             }).join("")
-          : `<div class="empty">${t("Не нашлось программ с открытыми окнами. Выбери .exe или впиши вручную.")}</div>`;
+          : `<div class="empty">${t(mac ? "Выбери приложение .app или отдельный исполняемый файл." : "Не нашлось программ с открытыми окнами. Выбери .exe или впиши вручную.")}</div>`;
       content = `<div style="display:flex;flex-direction:column;max-height:44vh;overflow:auto">${rows}</div>`;
     }
     const count = m.tab === "manual" ? manualStats(m).add.length : m.picked.size;
     body = `<div class="modal" role="dialog" aria-label="${t("Добавить приложение")}">${head(t("Добавить приложение"))}
       <div class="modal-body">${tabs}${content}</div>
       <div class="modal-foot">
-        ${m.tab === "running" ? `<button class="btn-ghost" data-action="pick-exe">${t("Выбрать .exe…")}</button>` : ""}
+        ${m.tab === "running" ? `<button class="btn-ghost" data-action="pick-exe">${t(mac ? "Выбрать файл…" : "Выбрать .exe…")}</button>` : ""}
         ${segTo("set-app-list", m.list, "proxy_apps", "direct_apps")}
         <span class="grow"></span>
         <button class="btn-accent" id="add-app-btn" data-action="confirm-add-app" ${count ? "" : "disabled"}>${addLabel(count)}</button>
@@ -1170,8 +1175,9 @@ async function onAction(action: string, el: HTMLElement, ev: Event) {
     }
     case "open-add-app": {
       const list = el.dataset.list as AppList;
-      st.modal = { kind: "add-app", list, tab: "running", text: "", loading: true, procs: [], picked: new Set(), manual: [] };
+      st.modal = { kind: "add-app", list, tab: "running", text: "", loading: !st.status?.macos, procs: [], picked: new Set(), manual: [] };
       render();
+      if (st.status?.macos) return;
       const procs = await invoke<Proc[]>("list_processes").catch(() => [] as Proc[]);
       if (st.modal?.kind === "add-app") { st.modal.procs = procs; st.modal.loading = false; render(); }
       return;
@@ -1179,14 +1185,19 @@ async function onAction(action: string, el: HTMLElement, ev: Event) {
     case "app-tab": if (st.modal?.kind === "add-app") { st.modal.tab = el.dataset.tab as "running" | "manual"; render(); document.getElementById("exe-list")?.focus(); } return;
     case "set-app-list": if (st.modal?.kind === "add-app") { st.modal.list = el.dataset.list as AppList; render(); } return;
     case "pick-exe": {
-      const file = await open({ multiple: false, filters: [{ name: t("Программы"), extensions: ["exe"] }] });
-      if (typeof file === "string" && st.modal?.kind === "add-app") {
+      const m = st.modal;
+      if (m?.kind !== "add-app") return;
+      try {
+        const mac = st.status?.macos;
+        const file = await open(mac ? { defaultPath: "/Applications" } : { filters: [{ name: t("Программы"), extensions: ["exe"] }] });
+        if (typeof file !== "string") return;
         const exe = file.split(/[\\/]/).pop()!;
-        const name = exe.replace(/\.exe$/i, "");
-        st.modal.manual.push({ name, exe });
-        st.modal.picked.add(exe);
+        const app = mac ? await invoke<Proc>("resolve_mac_app", { path: file }) : { exe, name: exe.replace(/\.exe$/i, "") };
+        if (st.modal !== m) return;
+        if (!m.manual.some((p) => p.exe === app.exe)) m.manual.push(app);
+        if (!st.settings!.rules[m.list].some((p) => p.exe.toLowerCase() === app.exe.toLowerCase())) m.picked.add(app.exe);
         render();
-      }
+      } catch (e) { toast(errText(e), true); }
       return;
     }
     case "confirm-add-app": {
@@ -1196,7 +1207,7 @@ async function onAction(action: string, el: HTMLElement, ev: Event) {
       let skipped = 0;
       if (m.tab === "manual") {
         const stats = manualStats(m);
-        add = stats.add.map((exe) => ({ name: exe.replace(/\.exe$/i, ""), exe }));
+        add = stats.add.map((exe) => ({ name: st.status?.macos ? exe : exe.replace(/\.exe$/i, ""), exe }));
         skipped = stats.dup;
       } else {
         const pool = [...m.manual, ...m.procs];

@@ -100,6 +100,7 @@ impl AppState {
             secret: self.core.secret.clone(),
             elevated: system::is_elevated(),
             windows: cfg!(windows),
+            macos: cfg!(target_os = "macos"),
             tun: settings::TUN_AVAILABLE,
             portable: self.portable,
             auto: s.auto_server,
@@ -118,6 +119,7 @@ struct Status {
     elevated: bool,
     /// Права администратора и автозапуск пока есть только в Windows.
     windows: bool,
+    macos: bool,
     /// Можно ли включить TUN (Windows, macOS).
     tun: bool,
     portable: bool,
@@ -1032,6 +1034,7 @@ pub fn run() {
             get_traffic,
             ping_servers,
             list_processes,
+            system::resolve_mac_app,
             get_logs,
             preview_config,
             open_data_dir,

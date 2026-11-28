@@ -10,6 +10,58 @@ pub struct ProcInfo {
     pub exe: String,
 }
 
+#[tauri::command]
+pub fn resolve_mac_app(path: std::path::PathBuf) -> Result<ProcInfo, String> {
+    let invalid = crate::i18n::tr("Выбери приложение .app или исполняемый файл", "Choose an .app or an executable file");
+    let (name, executable) = if path.is_dir() && path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("app")) {
+        let info = plist::Value::from_file(path.join("Contents/Info.plist")).map_err(|_| invalid)?;
+        let exe = info.as_dictionary().and_then(|d| d.get("CFBundleExecutable"))
+            .and_then(plist::Value::as_string).ok_or(invalid)?;
+        if std::path::Path::new(exe).file_name().and_then(|s| s.to_str()) != Some(exe) {
+            return Err(invalid.into());
+        }
+        (path.file_stem(), path.join("Contents/MacOS").join(exe))
+    } else {
+        (path.file_name(), path.clone())
+    };
+    let metadata = executable.metadata().map_err(|_| invalid)?;
+    if !metadata.is_file() { return Err(invalid.into()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 { return Err(invalid.into()); }
+    }
+    Ok(ProcInfo {
+        name: name.and_then(|s| s.to_str()).ok_or(invalid)?.into(),
+        exe: executable.file_name().and_then(|s| s.to_str()).ok_or(invalid)?.into(),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn mac_app_rule_uses_bundle_executable() {
+    let app = std::env::temp_dir().join(format!("Rule Test {}.app", rand::random::<u64>()));
+    let contents = app.join("Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    let executable = contents.join("MacOS/network-client");
+    std::fs::write(&executable, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut info = plist::Dictionary::new();
+    info.insert("CFBundleExecutable".into(), "network-client".into());
+    plist::Value::Dictionary(info).to_file_binary(contents.join("Info.plist")).unwrap();
+    let bundled = resolve_mac_app(app.clone()).unwrap();
+    assert_eq!(bundled.name, app.file_stem().unwrap().to_str().unwrap());
+    assert_eq!(bundled.exe, "network-client");
+    assert_eq!(resolve_mac_app(executable.clone()).unwrap().exe, bundled.exe);
+    std::fs::remove_file(executable).unwrap();
+    assert!(resolve_mac_app(app.clone()).is_err());
+    std::fs::remove_dir_all(app).unwrap();
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;

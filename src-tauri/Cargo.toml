@@ -1,6 +1,6 @@
 [package]
 name = "shredingerbox"
-version = "0.9.1"
+version = "0.9.2"
 description = "ShredingerBox - простой VPN-клиент на sing-box"
 edition = "2021"
 license = "GPL-3.0-or-later"
@@ -27,6 +27,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio = { version = "1", features = ["net", "time"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 url = "2"
+plist = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
