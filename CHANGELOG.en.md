@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.3
+
+- Fixed a WebView2 error when connecting in TUN mode from a standard Windows account. Even when another user approves elevation, the window and settings stay in the original account. Only the network core needs administrator rights.
+- On your first TUN connection on Windows, choose to install the service or connect once. The client connects automatically after installation. If you choose to connect once, the client remembers your choice. You can install the service later in Settings or when enabling automatic connection.
+- With the service installed, TUN connects without repeated elevation prompts, including at Windows sign-in.
+- When you enable Windows autostart again, the app starts with standard permissions for the current account only.
+
 ## 0.9.2
 
 - On macOS, the Add app dialog now accepts `.app` bundles and standalone executables.

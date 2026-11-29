@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "targets": ["msi"],
+    "createUpdaterArtifacts": false,
+    "windows": { "wix": { "template": "windows/tun-service.wxs" } }
+  }
+}

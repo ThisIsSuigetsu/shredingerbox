@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?include $(sys.SOURCEFILEDIR)..\..\tun-core.wxi ?>
+  <Product Id="*" Name="ShredingerBox TUN" Language="1033" Version="{{version}}"
+           Manufacturer="ShredingerBox" UpgradeCode="{0B33A0F1-F5B2-4C41-B57F-5DCB60A3F7B4}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer ShredingerBox TUN service is already installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="ServiceDir" Name="ShredingerBox TUN">
+          <Component Id="Worker" Guid="{06ED8B58-2E6C-49C0-B823-72CF74C9EF63}" Win64="yes">
+            <File Id="WorkerExe" Source="$(sys.SOURCEFILEDIR)..\..\shredingerbox.exe" KeyPath="yes"/>
+            <ServiceInstall Id="TunInstall" Name="ShredingerBoxTun" DisplayName="ShredingerBox TUN"
+              Description="Runs the ShredingerBox network core on demand." Type="ownProcess"
+              Start="demand" ErrorControl="normal" Vital="yes" Arguments="--tun-service"/>
+            <ServiceControl Id="TunControl" Name="ShredingerBoxTun" Stop="both" Remove="uninstall" Wait="yes"/>
+          </Component>
+          <Component Id="NetworkCore" Guid="{43BA3A0D-BC1C-4646-8D44-7C1369DF63F6}" Win64="yes">
+            <File Id="SingBox" Source="$(sys.SOURCEFILEDIR)..\..\sing-box.exe" KeyPath="yes"/>
+            <RegistryValue Root="HKLM" Key="Software\ShredingerBox\TunService" Name="Worker"
+                           Type="string" Value="1:$(var.CoreDigest)"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Service" Title="ShredingerBox TUN" Level="1">
+      <ComponentRef Id="Worker"/>
+      <ComponentRef Id="NetworkCore"/>
+    </Feature>
+    <CustomAction Id="GrantStart" FileKey="WorkerExe" ExeCommand="--grant-tun-start [UserSID]"
+                  Execute="deferred" Impersonate="no" Return="check"/>
+    <InstallExecuteSequence>
+      <Custom Action="GrantStart" After="InstallServices">NOT Installed</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

@@ -34,7 +34,8 @@ Add a subscription, press one button, you're connected. Fine-tuning lives in adv
 
 **Convenience**
 - Lives in the tray; the tray and taskbar icons show whether the VPN is on.
-- Autostart with Windows or macOS and auto-connect; on Windows TUN works without the UAC prompt.
+- Autostart with Windows or macOS and auto-connect. On Windows, open Settings → Install service
+  and approve installation once to connect TUN from this account without repeated prompts, including at sign-in.
 - Auto-update via GitHub Releases.
 - Service check: do YouTube, Discord, ChatGPT and others open through the current connection.
 - Settings export and import in one file.
@@ -83,7 +84,7 @@ npm run tauri dev
 ```
 
 Or just run `start-dev.bat` - it downloads the sing-box core, installs dependencies and starts the app.
-TUN mode needs administrator rights, so run it as administrator to test TUN.
+To test TUN, start the app normally and approve the Windows prompt when connecting.
 
 Tests for link parsing and config generation: `cd src-tauri && cargo test`.
 

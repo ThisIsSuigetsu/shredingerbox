@@ -16,6 +16,9 @@ use tauri_plugin_shell::ShellExt;
 
 const MAX_LOG_LINES: usize = 500;
 
+#[cfg(windows)]
+pub(crate) mod windows_tun;
+
 /// Тег сервера в конфиге sing-box.
 pub fn server_tag(id: &str) -> String {
     format!("srv-{id}")
@@ -30,6 +33,9 @@ struct RootCore {
 
 pub struct Core {
     child: Mutex<Option<CommandChild>>,
+    #[cfg(windows)]
+    windows_tun: Mutex<Option<windows_tun::Session>>,
+    starts: tokio::sync::Mutex<()>,
     root: Mutex<Option<RootCore>>,
     /// Номер запуска: чтобы событие «процесс завершился» от старого запуска
     /// не сбросило состояние нового (при переподключении).
@@ -53,6 +59,9 @@ impl Core {
             .collect();
         Self {
             child: Mutex::new(None),
+            #[cfg(windows)]
+            windows_tun: Mutex::new(None),
+            starts: tokio::sync::Mutex::new(()),
             root: Mutex::new(None),
             generation: AtomicU64::new(0),
             mode: Mutex::new(None),
@@ -74,6 +83,8 @@ impl Core {
     }
 
     pub fn is_running(&self) -> bool {
+        #[cfg(windows)]
+        if self.windows_tun.lock().unwrap().is_some() { return self.running_mode() == Some(Mode::Tun); }
         self.child.lock().unwrap().is_some() || self.root.lock().unwrap().is_some()
     }
 
@@ -89,7 +100,7 @@ impl Core {
         logs.push_back(line);
     }
 
-    pub fn write_config(&self, settings: &Settings, data_dir: &Path) -> Result<String, String> {
+    fn render_config(settings: &Settings, params: &CoreParams) -> Result<String, String> {
         let server = settings
             .selected_server()
             .ok_or(tr("Сначала добавь сервер или подписку", "Add a server or a subscription first"))?;
@@ -107,23 +118,27 @@ impl Core {
             settings,
             &outbounds,
             &server_tag(&server.id),
-            &CoreParams { api_port: self.api_port, secret: self.secret.clone() },
+            params,
         );
+        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())
+    }
+
+    pub fn write_config(&self, settings: &Settings, data_dir: &Path) -> Result<String, String> {
+        let text = Self::render_config(settings, &CoreParams { api_port: self.api_port, secret: self.secret.clone() })?;
         std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
         let path = data_dir.join("config.json");
-        let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         std::fs::write(&path, &text).map_err(|e| e.to_string())?;
         Ok(text)
     }
 
-    pub async fn start(&self, app: &AppHandle, settings: &Settings, data_dir: &Path) -> Result<(), String> {
+    pub async fn start(&self, app: &AppHandle, settings: &Settings, data_dir: &Path, _allow_windows_prompt: bool) -> Result<(), String> {
+        let _start = self.starts.lock().await;
         self.stop();
+        #[cfg(windows)]
+        let generation = self.generation();
 
         if settings.mode == Mode::Tun && !crate::settings::TUN_AVAILABLE {
             return Err(tr("Режим TUN недоступен на этой системе - включи «Прокси»", "TUN mode is not available on this system - switch to Proxy").into());
-        }
-        if settings.mode == Mode::Tun && !system::is_elevated() {
-            return Err("NEED_ADMIN".into());
         }
 
         // Если TUN только что остановился, ждём, пока Windows удалит старый адаптер,
@@ -157,6 +172,10 @@ impl Core {
         }
 
         // macOS: TUN требует root - запускаем ядро через системное окно пароля.
+        #[cfg(windows)]
+        if settings.mode == Mode::Tun && !system::is_elevated() {
+            return windows_tun::start(app, self, settings, generation, _allow_windows_prompt).await;
+        }
         #[cfg(target_os = "macos")]
         if settings.mode == Mode::Tun {
             let child = mac_tun::spawn(&cfg_path, data_dir).await?;
@@ -241,6 +260,11 @@ impl Core {
     pub fn stop(&self) {
         // Новый номер запуска: событие Terminated от убитого процесса будет проигнорировано.
         self.generation.fetch_add(1, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let session = self.windows_tun.lock().unwrap().take();
+            if let Some(session) = session { session.stop(); }
+        }
         if let Some(child) = self.child.lock().unwrap().take() {
             let _ = child.kill();
         }

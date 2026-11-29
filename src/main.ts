@@ -45,11 +45,11 @@ type AppList = "proxy_apps" | "direct_apps";
 type SiteList = "proxy_domains" | "direct_domains";
 interface Usage { up: number; down: number }
 type Modal =
+  | { kind: "tun-service"; intent: "connect" | "autoconnect"; waiting: boolean }
   | { kind: "add-server"; busy: boolean; error: string }
   | { kind: "add-app"; list: AppList; tab: "running" | "manual"; text: string; loading: boolean; procs: Proc[]; picked: Set<string>; manual: Proc[] }
   | { kind: "add-sites"; list: SiteList; text: string }
   | { kind: "list"; list: AppList | SiteList; filter: string }
-  | { kind: "admin" }
   | { kind: "reminder" }
   | { kind: "clipboard"; text: string; busy: boolean; error: string }
   | { kind: "update"; version: string; current: string; notes: string; busy: boolean; progress: number; error: string }
@@ -75,6 +75,8 @@ const st = {
   logs: [] as string[],
   autostart: false,
   autostartBusy: false,
+  tunService: false,
+  installingTun: false,
   siteTab: "proxy_domains" as SiteList,
   /** Какой сервер сейчас выбрало «Авто» (id), пока VPN включён. */
   autoNow: null as string | null,
@@ -383,7 +385,46 @@ async function refreshStatus() {
   if (!st.status.running) stopTraffic();
 }
 
-async function toggleConnect() {
+function offerTunService(intent: "connect" | "autoconnect") {
+  st.modal = { kind: "tun-service", intent, waiting: false };
+  render();
+  const win = getCurrentWindow();
+  void win.unminimize().then(() => win.show()).then(() => win.setFocus()).catch(() => {});
+}
+
+async function installTunService() {
+  if (st.installingTun) return;
+  const offer = st.modal?.kind === "tun-service" ? st.modal : null;
+  st.installingTun = true;
+  render();
+  try {
+    st.tunService = await invoke<boolean>("install_tun_service");
+    if (!st.tunService) {
+      toast(t("Открой скачанный установщик службы."));
+      if (!offer) return;
+      offer.waiting = true;
+      render();
+      while (st.modal === offer && !st.tunService) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (st.modal !== offer) return;
+        st.tunService = await invoke<boolean>("tun_service_available");
+      }
+    }
+    if (offer && st.modal === offer) {
+      st.modal = null;
+      if (offer.intent === "autoconnect") await saveSettings(x => { x.general.autoconnect = true; });
+      else if (!st.status?.running && st.settings?.mode === "tun") await toggleConnect();
+    }
+    if (st.tunService && offer?.intent !== "connect") toast(t("Служба установлена"));
+  } catch (e) { toast(errText(e), true); }
+  finally {
+    if (offer) offer.waiting = false;
+    st.installingTun = false;
+    render();
+  }
+}
+
+async function toggleConnect(atLogin = false, manual = false) {
   if (st.busy || !st.settings) return;
   if (!st.status?.running && st.settings.servers.length === 0) {
     st.modal = { kind: "add-server", busy: false, error: "" };
@@ -392,17 +433,20 @@ async function toggleConnect() {
   st.busy = true;
   render();
   try {
-    if (st.status?.running) {
+    if (manual && !st.status?.running && st.status?.windows && st.settings.mode === "tun"
+        && !localStorage.getItem("tun-service-connect-dismissed")
+        && !await invoke<boolean>("tun_service_available")) {
+      offerTunService("connect");
+    } else if (st.status?.running) {
       st.status = await invoke<Status>("disconnect");
       stopTraffic();
     } else {
-      st.status = await invoke<Status>("connect");
+      st.status = await invoke<Status>("connect", { atLogin });
       st.connectedAt = Date.now();
       startTraffic();
     }
   } catch (e) {
-    if (errText(e) === "NEED_ADMIN") st.modal = { kind: "admin" };
-    else toast(errText(e), true);
+    toast(errText(e), true);
   }
   st.busy = false;
   syncIndicators();
@@ -842,11 +886,13 @@ function settingsView(): string {
       .map(([v, l]) => `<button class="${value === v ? "on" : ""}" aria-pressed="${value === v}" data-action="${action}" data-value="${v}">${l}</button>`).join("")}</div>`;
   const behaviour = `<section class="card" style="gap:0;padding:6px 16px">
       ${st.status?.autostart ? (windows
-          ? row(t("Запускать вместе с Windows"), t("Сразу с правами администратора - TUN без окна UAC"), sw(st.autostart, "toggle-autostart", t("Запускать вместе с Windows"), st.autostartBusy))
+          ? row(t("Запускать вместе с Windows"), t("Клиент стартует в области уведомлений"), sw(st.autostart, "toggle-autostart", t("Запускать вместе с Windows"), st.autostartBusy))
           : row(t("Запускать при входе в macOS"), t("Клиент стартует в строке меню, окно не открывается"), sw(st.autostart, "toggle-autostart", t("Запускать при входе в macOS"), st.autostartBusy)))
-        + row(t("Подключаться при автозапуске"), windows || s.mode !== "tun"
+        + row(t("Подключаться при автозапуске"), s.mode !== "tun" || (windows && st.tunService)
           ? t("Клиент стартует в трее и сразу включает VPN")
-          : t("В режиме TUN macOS при входе спросит пароль администратора"), sw(g.autoconnect, "toggle-autoconnect", t("Подключаться при автозапуске"))) : ""}
+          : windows ? t("Для подключения TUN при входе установи службу.") : t("В режиме TUN macOS при входе спросит пароль администратора"), sw(g.autoconnect, "toggle-autoconnect", t("Подключаться при автозапуске"))) : ""}
+      ${windows ? row(t("TUN без повторных запросов"), t("Один раз разреши установку службы для этой учётной записи."),
+        st.tunService ? t("Служба установлена") : `<button class="btn-ghost" data-action="install-tun" ${st.installingTun ? "disabled" : ""}>${t("Установить службу")}</button>`) : ""}
       ${row(t("Проверять обновления"), t("Версия {v} · новые версии приходят с GitHub", { v: esc(APP_VERSION) + (st.status?.portable ? " · portable" : "") }),
         `<button class="btn-ghost" data-action="check-update-now" style="height:36px">${t("Проверить")}</button>${sw(g.check_updates, "toggle-updates", t("Проверять обновления"))}`)}
       ${row(t("Предлагать ключи из буфера обмена"), t("Скопировал ключ или подписку - открыл клиент - он предложит добавить"), sw(g.clipboard_offer, "toggle-clipboard", t("Предлагать ключи из буфера обмена")))}
@@ -871,9 +917,6 @@ function settingsView(): string {
           `<input id="rem-note" class="field" style="width:280px" data-change="reminder-note" value="${esc(r.note)}" placeholder="${t("Пора продлить подписку на VPN.")}" />`, "rem-note") : ""}
     </section>`;
   const system = `<section class="card" style="gap:0;padding:6px 16px">
-      ${windows ? row(t("Права администратора"), t("Нужны для режима TUN"), st.status?.elevated
-        ? `<span style="color:var(--accent-ink);font-size:13px;font-weight:600">${t("Есть")}</span>`
-        : `<button class="btn-ghost" data-action="restart-admin">${t("Перезапустить с правами")}</button>`) : ""}
       ${row(t("Перенос настроек"), t("Серверы, подписки и правила в одном файле. В нём твои ключи - не выкладывай его"),
         `<div style="display:flex;gap:8px"><button class="btn-ghost" data-action="export-settings">${t("Экспорт")}</button><button class="btn-ghost" data-action="import-settings">${t("Импорт")}</button></div>`)}
       ${row(t("Папка данных"), t("Настройки, конфиг и кэш ядра"), `<button class="btn-ghost" data-action="open-data-dir">${t("Открыть")}</button>`)}
@@ -909,7 +952,17 @@ function modalView(): string {
       <button class="${current === b ? "on" : ""}" data-action="${action}" data-list="${b}">${t("Напрямую")}</button>
     </div>`;
   let body = "";
-  if (m.kind === "add-server") {
+  if (m.kind === "tun-service") {
+    const connect = m.intent === "connect";
+    const title = t(connect ? "Подключаться без повторных запросов Windows?" : "Включить автоподключение TUN?");
+    const description = m.waiting ? t("Открой скачанный установщик службы.") : t(connect
+      ? "Один раз подтверди установку службы, чтобы подключать TUN без запроса прав, в том числе при входе в Windows."
+      : "Для подключения TUN при входе в Windows один раз подтверди установку службы.");
+    body = `<div class="modal" role="dialog" aria-label="${title}">${head(title)}
+      <div class="modal-body">${description}</div>
+      <div class="modal-foot"><button class="btn-ghost" data-action="${connect ? "tun-once" : "close-modal"}" ${st.installingTun && connect ? "disabled" : ""}>${t(connect ? "Подключиться один раз" : "Не сейчас")}</button><span class="grow"></span>
+      <button class="btn-accent" data-action="install-tun" ${st.installingTun ? "disabled" : ""}>${t(connect ? "Установить и подключиться" : "Установить и включить")}</button></div></div>`;
+  } else if (m.kind === "add-server") {
     body = `<form class="modal" data-form="add-server">${head(t("Добавить сервер"))}
       <div class="modal-body">
         <label for="link" class="muted" style="font-size:13px">${t("Ключ (vless://, hy2://, trojan://, ss://) или ссылка на подписку. Можно несколько строк.")}</label>
@@ -1032,12 +1085,6 @@ function modalView(): string {
       </div>
       <div class="modal-foot"><button class="btn-ghost" data-action="reminder-disable">${t("Больше не напоминать")}</button><span class="grow"></span>
         <button class="btn-accent" data-action="close-modal">${t("Понятно")}</button></div></div>`;
-  } else if (m.kind === "admin") {
-    body = `<div class="modal" role="dialog" aria-label="${t("Нужны права администратора")}">${head(t("Нужны права администратора"))}
-      <div class="modal-body"><p style="margin:0;line-height:1.55">${t("Режим TUN перехватывает весь трафик системы, поэтому Windows требует права администратора. ShredingerBox перезапустится и сразу подключится.")}</p>
-      <p class="muted" style="margin:0;font-size:13px">${t("Или переключись на режим «Прокси» - ему права не нужны.")}</p></div>
-      <div class="modal-foot"><button class="btn-ghost" data-action="use-proxy-mode">${t("Включить «Прокси»")}</button><span class="grow"></span>
-        <button class="btn-accent" data-action="restart-admin">${t("Перезапустить")}</button></div></div>`;
   } else if (m.kind === "text") {
     body = `<div class="modal wide" role="dialog" aria-label="${esc(m.title)}">${head(esc(m.title))}
       <div class="modal-body"><pre class="code" id="text-pre">${esc(m.text || t("Пусто"))}</pre></div></div>`;
@@ -1107,7 +1154,7 @@ async function onAction(action: string, el: HTMLElement, ev: Event) {
     case "win-min": return win.minimize();
     case "win-max": return win.toggleMaximize();
     case "win-close": return win.close();
-    case "toggle-connect": tunRetries = 0; return toggleConnect();
+    case "toggle-connect": tunRetries = 0; return toggleConnect(false, true);
     case "set-mode": {
       const mode = el.dataset.mode as Mode;
       if (mode === s.mode) return;
@@ -1247,8 +1294,12 @@ async function onAction(action: string, el: HTMLElement, ev: Event) {
       return render();
     }
     case "open-data-dir": return invoke("open_data_dir").catch((e: unknown) => toast(errText(e), true));
-    case "restart-admin": return invoke("restart_as_admin").catch((e: unknown) => toast(errText(e), true));
-    case "use-proxy-mode": st.modal = null; await saveSettings((x) => { x.mode = "proxy"; }); return toggleConnect();
+    case "install-tun": return installTunService();
+    case "tun-once":
+      if (st.modal?.kind !== "tun-service" || st.installingTun) return;
+      localStorage.setItem("tun-service-connect-dismissed", "1");
+      st.modal = null;
+      return toggleConnect();
     case "toggle-autostart": {
       st.autostartBusy = true;
       render();
@@ -1259,7 +1310,11 @@ async function onAction(action: string, el: HTMLElement, ev: Event) {
       st.autostartBusy = false;
       return render();
     }
-    case "toggle-autoconnect": return saveSettings((x) => { x.general.autoconnect = !x.general.autoconnect; });
+    case "toggle-autoconnect":
+      if (!s.general.autoconnect && s.mode === "tun" && st.status?.windows && !st.tunService) {
+        return offerTunService("autoconnect");
+      }
+      return saveSettings((x) => { x.general.autoconnect = !x.general.autoconnect; });
     case "toggle-tray": return saveSettings((x) => { x.general.close_to_tray = !x.general.close_to_tray; });
     case "set-theme": return saveSettings((x) => { x.general.theme = el.dataset.value as Theme; });
     case "set-language": {
@@ -1459,7 +1514,7 @@ async function init() {
       if (pre) { pre.textContent = st.modal.text; pre.scrollTop = pre.scrollHeight; }
     }
   });
-  await listen("tray-toggle", () => { tunRetries = 0; toggleConnect(); });
+  await listen("tray-toggle", () => { tunRetries = 0; toggleConnect(false, true); });
   await listen<{ code: number | null; last: string }>("core-exit", (e: { payload: { code: number | null; last: string } }) => {
     stopTraffic();
     if (st.status) st.status.running = false;
@@ -1489,6 +1544,11 @@ async function init() {
   autoUpdateSubs(true);
   setInterval(() => autoUpdateSubs(), 15 * 60 * 1000);
   if (full.settings.servers.length) pingAll();
+  if (full.status.windows) {
+    const refreshService = async () => { st.tunService = await invoke<boolean>("tun_service_available").catch(() => false); render(); };
+    await refreshService();
+    window.addEventListener("focus", () => { if (!st.installingTun) void refreshService(); });
+  }
   st.autostart = await invoke<boolean>("get_autostart").catch(() => false);
   syncIndicators();
   render();
@@ -1508,7 +1568,7 @@ async function init() {
   setTimeout(() => checkUpdate(), 10_000);
   setInterval(() => checkUpdate(), 6 * 60 * 60 * 1000);
   const shouldConnect = flags.autoconnect || (flags.autostart && full.settings.general.autoconnect);
-  if (shouldConnect && !st.status?.running) toggleConnect();
+  if (shouldConnect && !st.status?.running) await toggleConnect(flags.autostart);
 }
 
 init().catch((e) => {

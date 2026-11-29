@@ -251,17 +251,10 @@ pub fn clear_system_proxy() -> Result<(), String> {
     Ok(())
 }
 
-/// Перезапуск клиента с правами администратора (для TUN).
-pub fn restart_as_admin() -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        Ok(win::run_elevated(&exe, "--autoconnect"))
-    }
-    #[cfg(not(windows))]
-    {
-        Err(crate::i18n::tr("Перезапуск с правами администратора есть только в Windows", "Restarting as administrator is only available on Windows").into())
-    }
+#[cfg(windows)]
+pub fn launch_tun_helper(port: u16, client: &str, server: &str) -> std::io::Result<bool> {
+    let exe = std::env::current_exe()?;
+    Ok(win::run_elevated(&exe, &format!("--tun-helper {port} {client} {server}")))
 }
 
 /// Программы, у которых есть окно - их пользователь и узнает в списке.
@@ -417,30 +410,44 @@ pub fn focus_existing_instance() {
 
 // ---------- автозапуск через планировщик задач ----------
 //
-// Задача с «наивысшими правами» решает сразу две вещи:
-// 1) клиент стартует при входе в Windows уже с правами администратора (TUN без UAC);
-// 2) обычный экземпляр может перезапуститься с правами через `schtasks /Run`
-//    тоже без окна UAC.
 
 const TASK_NAME: &str = "ShredingerBox";
 
 #[cfg(windows)]
-fn schtasks(args: &[&str]) -> bool {
+pub fn system_exe(name: &str) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 32768];
+    let len = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() { return Err(std::io::Error::last_os_error().to_string()); }
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])).join(name))
+}
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+fn legacy_autostart() -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("schtasks")
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Ok(tool) = system_exe("schtasks.exe") else { return false };
+    let Ok(result) = std::process::Command::new(tool).args(["/Query", "/TN", TASK_NAME, "/XML"]).creation_flags(0x08000000).output() else { return false };
+    if !result.status.success() { return false; }
+    let xml = if result.stdout.contains(&0) {
+        String::from_utf16_lossy(&result.stdout.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>())
+    } else { String::from_utf8_lossy(&result.stdout).into_owned() };
+    let account = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    let owner = xml.split("<UserId>").nth(1).and_then(|v| v.split("</UserId>").next()).unwrap_or_default();
+    if owner.eq_ignore_ascii_case(&account) { return true; }
+    if !owner.starts_with("S-1-") { return false; }
+    let Ok(whoami) = system_exe("whoami.exe") else { return false };
+    std::process::Command::new(whoami).args(["/user", "/fo", "csv", "/nh"]).creation_flags(0x08000000).output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).split('"').any(|v| v == owner))
 }
 
 pub fn autostart_enabled() -> bool {
     #[cfg(windows)]
     {
-        schtasks(&["/Query", "/TN", TASK_NAME])
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>(TASK_NAME)).is_ok() || legacy_autostart()
     }
     #[cfg(target_os = "macos")]
     {
@@ -509,86 +516,35 @@ mod mac_autostart {
     }
 }
 
-#[cfg(windows)]
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// XML задачи: без ограничений «только от сети» и «остановить через 3 дня»,
-/// которые schtasks ставит по умолчанию.
-#[cfg(windows)]
-fn task_xml(exe: &std::path::Path) -> String {
-    let user = format!(
-        "{}\\{}",
-        std::env::var("USERDOMAIN").unwrap_or_default(),
-        std::env::var("USERNAME").unwrap_or_default()
-    );
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>ShredingerBox: запуск при входе в Windows</Description></RegistrationInfo>
-  <Triggers>
-    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT10S</Delay></LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Priority>7</Priority>
-  </Settings>
-  <Actions Context="Author">
-    <Exec><Command>{exe}</Command><Arguments>--autostart</Arguments></Exec>
-  </Actions>
-</Task>"#,
-        user = xml_escape(&user),
-        exe = xml_escape(&exe.to_string_lossy()),
-    )
-}
-
 /// Включить или выключить автозапуск. Без прав администратора Windows покажет UAC один раз.
 pub fn set_autostart(enable: bool, data_dir: &std::path::Path) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        let mut args: Vec<String> = vec![];
-        if enable {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let xml_path = data_dir.join("autostart-task.xml");
-            // schtasks ждёт XML в UTF-16 с BOM
-            let mut bytes = vec![0xFF, 0xFE];
-            for unit in task_xml(&exe).encode_utf16() {
-                bytes.extend_from_slice(&unit.to_le_bytes());
-            }
-            std::fs::write(&xml_path, bytes).map_err(|e| e.to_string())?;
-            args.extend(["/Create", "/F", "/TN", TASK_NAME, "/XML"].map(String::from));
-            args.push(xml_path.to_string_lossy().to_string());
-        } else {
-            args.extend(["/Delete", "/F", "/TN", TASK_NAME].map(String::from));
-        }
-
-        if is_elevated() {
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            schtasks(&refs);
-        } else {
-            let params = args
-                .iter()
-                .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !win::run_elevated(std::path::Path::new("schtasks.exe"), &params) {
-                return Err(crate::i18n::tr("Права администратора не выданы", "Administrator rights were not granted").into());
-            }
-            // Задача создаётся в отдельном процессе - ждём, пока она появится или исчезнет.
-            for _ in 0..40 {
-                if autostart_enabled() == enable {
-                    break;
+        use std::os::windows::process::CommandExt;
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let _ = data_dir;
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
+        if !enable && legacy_autostart() {
+            let tool = system_exe("schtasks.exe")?;
+            let deleted = std::process::Command::new(&tool).args(["/Delete", "/F", "/TN", TASK_NAME])
+                .creation_flags(0x08000000).output().is_ok_and(|o| o.status.success());
+            if !deleted {
+                if !win::run_elevated(&tool, &format!("/Delete /F /TN {TASK_NAME}")) {
+                    return Err(crate::i18n::tr("Отключение автозапуска отменено", "Startup change cancelled").into());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                for _ in 0..40 {
+                    if !legacy_autostart() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
             }
+        }
+        if enable {
+            if !legacy_autostart() {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                key.set_value(TASK_NAME, &format!("\"{}\" --autostart", exe.display())).map_err(|e| e.to_string())?;
+            }
+        } else if let Err(e) = key.delete_value(TASK_NAME) {
+            if e.kind() != std::io::ErrorKind::NotFound { return Err(e.to_string()); }
         }
         Ok(autostart_enabled())
     }
@@ -605,17 +561,6 @@ pub fn set_autostart(enable: bool, data_dir: &std::path::Path) -> Result<bool, S
     }
 }
 
-/// Перезапуск с правами через задачу автозапуска - без окна UAC.
-pub fn run_autostart_task() -> bool {
-    #[cfg(windows)]
-    {
-        schtasks(&["/Run", "/TN", TASK_NAME])
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
 
 /// Открыть папку в проводнике или ссылку в браузере.
 pub fn open_folder(path: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {

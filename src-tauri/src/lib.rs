@@ -76,7 +76,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-const PENDING_CONNECT: &str = "pending-connect";
+
 
 
 impl AppState {
@@ -218,7 +218,7 @@ fn new_id() -> String {
 async fn restart_if_running(app: &AppHandle, state: &AppState) -> Result<(), String> {
     if state.core.is_running() {
         let s = state.snapshot();
-        state.core.start(app, &s, &state.data_dir).await?;
+        state.core.start(app, &s, &state.data_dir, true).await?;
     }
     Ok(())
 }
@@ -579,9 +579,9 @@ fn remove_server(state: State<AppState>, id: String) -> Result<Settings, String>
 }
 
 #[tauri::command]
-async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<Status, String> {
+async fn connect(app: AppHandle, state: State<'_, AppState>, at_login: Option<bool>) -> Result<Status, String> {
     let s = state.snapshot();
-    let started = state.core.start(&app, &s, &state.data_dir).await;
+    let started = state.core.start(&app, &s, &state.data_dir, !at_login.unwrap_or(false)).await;
     update_indicators(&app);
     started?;
     Ok(state.status())
@@ -725,26 +725,6 @@ fn open_data_dir(state: State<AppState>) -> Result<(), String> {
     system::open_folder(&state.data_dir)
 }
 
-/// Перезапуск с правами администратора. Если включён автозапуск - через его задачу,
-/// без окна UAC; иначе - обычный запрос UAC.
-#[tauri::command]
-fn restart_as_admin(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    if system::autostart_enabled() {
-        let marker = state.data_dir.join(PENDING_CONNECT);
-        std::fs::write(&marker, b"1").map_err(|e| e.to_string())?;
-        if system::run_autostart_task() {
-            app.exit(0);
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&marker);
-    }
-    if system::restart_as_admin()? {
-        app.exit(0);
-        Ok(())
-    } else {
-        Err(tr("Права администратора не выданы", "Administrator rights were not granted").into())
-    }
-}
 
 /// Переименовать подписку.
 #[tauri::command]
@@ -837,6 +817,39 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<()
 #[tauri::command]
 fn get_autostart() -> bool {
     system::autostart_enabled()
+}
+
+#[tauri::command]
+fn tun_service_available() -> bool {
+    #[cfg(windows)]
+    { core::windows_tun::service::available() }
+    #[cfg(not(windows))]
+    { false }
+}
+
+#[tauri::command]
+async fn install_tun_service() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("ShredingerBox-TUN.msi");
+            if !path.is_file() {
+                system::open_folder(format!("https://github.com/ThisIsSuigetsu/shredingerbox/releases/download/v{}/ShredingerBox-TUN.msi", env!("CARGO_PKG_VERSION")))?;
+                return Ok(false);
+            }
+            let status = std::process::Command::new(system::system_exe("msiexec.exe")?)
+                .arg("/i").arg(path).arg("/passive").arg("/norestart").status().map_err(|e| e.to_string())?;
+            if !matches!(status.code(), Some(0 | 3010)) {
+                return Err(format!("Windows Installer: {status}"));
+            }
+            if !core::windows_tun::service::available() {
+                return Err(tr("У этой учётной записи нет доступа к службе TUN", "This account cannot start the TUN service").into());
+            }
+            Ok(true)
+        }).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    { Ok(false) }
 }
 
 #[tauri::command]
@@ -944,6 +957,8 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if core::windows_tun::dispatch() { return; }
     // Только одна копия. При автозапуске и перезапуске с правами старая копия ещё
     // закрывается - ждём её до 8 секунд. При обычном повторном запуске просто
     // показываем окно уже работающей копии.
@@ -970,17 +985,11 @@ pub fn run() {
             // Точный язык «как в системе» пришлёт интерфейс, а явный выбор ставим сразу.
             i18n::set_english(settings.general.language == "en");
 
-            // Метка «подключись после перезапуска» от restart_as_admin через задачу.
-            let marker = data_dir.join(PENDING_CONNECT);
-            let pending = marker.exists();
-            if pending {
-                let _ = std::fs::remove_file(&marker);
-            }
             let args: Vec<String> = std::env::args().collect();
-            let autostart = args.iter().any(|a| a == "--autostart") && !pending;
+            let autostart = args.iter().any(|a| a == "--autostart");
             let launch = Launch {
                 autostart,
-                autoconnect: pending || args.iter().any(|a| a == "--autoconnect"),
+                autoconnect: args.iter().any(|a| a == "--autoconnect"),
             };
             system::remove_legacy_url_scheme();
 
@@ -1038,13 +1047,14 @@ pub fn run() {
             get_logs,
             preview_config,
             open_data_dir,
-            restart_as_admin,
             startup_flags,
             get_autostart,
             clipboard_candidate,
             check_update,
             install_update,
             set_autostart,
+            tun_service_available,
+            install_tun_service,
             sync_indicators,
             set_language,
             export_settings,

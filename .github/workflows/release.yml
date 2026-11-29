@@ -84,6 +84,11 @@ jobs:
       - name: Portable-версия (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/make-portable.ps1 "${{ github.ref_name }}"
+        run: |
+          ./scripts/build-tun-service.ps1
+          ./scripts/test-tun-service.ps1 src-tauri/target/release/ShredingerBox-TUN.msi
+          gh release upload "${{ github.ref_name }}" src-tauri/target/release/ShredingerBox-TUN.msi --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/make-portable.ps1 "${{ github.ref_name }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

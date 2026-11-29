@@ -1,31 +1,35 @@
-# Portable-версия для Windows: zip с ShredingerBox.exe, ядром и portable.txt,
-# по которому клиент хранит все данные в папке data рядом с собой.
-# Запускается в GitHub Actions после сборки и загружает zip в релиз.
-#   ./scripts/make-portable.ps1 v0.6.1
-param([Parameter(Mandatory = $true)][string]$Tag)
-
+# Pack the Windows client, pinned core and optional service installer into a portable ZIP.
+param([Parameter(Mandatory = $true)][string]$Tag, [switch]$PackageOnly)
 $ErrorActionPreference = 'Stop'
-Set-Location (Join-Path $PSScriptRoot '..')
-
 $version = $Tag.TrimStart('v')
-$out = Join-Path $env:RUNNER_TEMP 'ShredingerBox'
-if (Test-Path $out) { Remove-Item $out -Recurse -Force }
-New-Item -ItemType Directory $out | Out-Null
-
-Copy-Item 'src-tauri/target/release/shredingerbox.exe' (Join-Path $out 'ShredingerBox.exe')
-Copy-Item 'src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe' (Join-Path $out 'sing-box.exe')
-@"
-ShredingerBox $version - portable-версия.
-
-Пока этот файл лежит рядом с ShredingerBox.exe, все настройки, подписки и статистика
-хранятся в папке data рядом с программой. Папку можно переносить целиком.
-
-Обновление: скачай новый zip со страницы
-https://github.com/ThisIsSuigetsu/shredingerbox/releases/latest
-и распакуй поверх старой папки - папка data останется.
-"@ | Set-Content (Join-Path $out 'portable.txt') -Encoding utf8
-
-$zip = Join-Path $env:RUNNER_TEMP "ShredingerBox_${version}_x64-portable.zip"
-Compress-Archive -Path $out -DestinationPath $zip -Force
-gh release upload $Tag $zip --clobber
-Write-Host "Загружено: $zip"
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a release version' }
+$release = (Resolve-Path (Join-Path $PSScriptRoot '../src-tauri/target/release')).Path
+$out = if ($PackageOnly) { Join-Path $release 'bundle/portable' } else { $env:RUNNER_TEMP }
+[IO.Directory]::CreateDirectory($out) | Out-Null
+$zip = Join-Path $out "ShredingerBox_${version}_x64-portable.zip"
+$temp = Join-Path $out ([guid]::NewGuid().ToString() + '.zip')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+try {
+    $archive = [IO.Compression.ZipFile]::Open($temp, 'Create')
+    try {
+        foreach ($name in 'ShredingerBox.exe', 'sing-box.exe', 'ShredingerBox-TUN.msi') {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $release $name), "ShredingerBox/$name") | Out-Null
+        }
+        $writer = [IO.StreamWriter]::new($archive.CreateEntry('ShredingerBox/portable.txt').Open())
+        try {
+            $writer.WriteLine("ShredingerBox $version - portable")
+            $writer.WriteLine("Настройки, подписки и статистика находятся в папке data рядом с программой.")
+            $writer.WriteLine("Для TUN без повторных запросов открой Настройки и нажми «Установить службу».")
+            $writer.WriteLine("Для обновления распакуй новый архив поверх старой папки, сохранив data.")
+        } finally { $writer.Dispose() }
+    } finally { $archive.Dispose() }
+    if ([IO.File]::Exists($zip)) { [IO.File]::Replace($temp, $zip, [NullString]::Value) }
+    else { [IO.File]::Move($temp, $zip) }
+} finally {
+    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+}
+if (!$PackageOnly) {
+    gh release upload $Tag $zip --clobber
+    if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP upload failed' }
+}
+Write-Host $zip
