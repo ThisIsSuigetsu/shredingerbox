@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.4
+
+- Updated sing-box to 1.14.9. If you use the Windows TUN service, open Settings and select Install service to update it.
+- Updated actions/setup-node to 7.2.0.
+- The log viewer fetches the latest 500 lines in batches while open, reducing UI load during bursts of log messages.
+
 ## 0.9.3
 
 - Fixed a WebView2 error when connecting in TUN mode from a standard Windows account. Even when another user approves elevation, the window and settings stay in the original account. Only the network core needs administrator rights.

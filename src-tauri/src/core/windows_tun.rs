@@ -194,7 +194,6 @@ pub(super) async fn start(
                 line.clone()
             };
             state.core.push_log(line.clone());
-            let _ = handle.emit("core-log", &line);
             last = detail;
         }
         let _ = on_stop.send(());

@@ -219,7 +219,6 @@ impl Core {
                             last_line = line.to_string();
                             let state = app2.state::<crate::AppState>();
                             state.core.push_log(line.to_string());
-                            let _ = app2.emit("core-log", line.to_string());
                         }
                     }
                     CommandEvent::Terminated(payload) => {
@@ -380,7 +379,6 @@ mod mac_tun {
                         for line in text.lines().filter(|l| !l.trim().is_empty()) {
                             last = line.to_string();
                             state.core.push_log(line.to_string());
-                            let _ = app.emit("core-log", line.to_string());
                         }
                     }
                 }

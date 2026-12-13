@@ -8,7 +8,7 @@ $Version = $Version.TrimStart('v')
 $headers = @{ 'User-Agent' = 'ShredingerBox' }
 $rel = Invoke-RestMethod "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$Version" -Headers $headers
 if ($rel.prerelease) { throw "v$Version - предварительная версия, в сборку её не берём" }
-Write-Host "sing-box v$Version: опубликован $($rel.published_at), автор релиза $($rel.author.login)"
+Write-Host "sing-box v${Version}: опубликован $($rel.published_at), автор релиза $($rel.author.login)"
 
 $tmp = Join-Path $env:TEMP 'shredingerbox-sing-box-update'
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue

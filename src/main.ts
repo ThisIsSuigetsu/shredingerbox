@@ -55,7 +55,7 @@ type Modal =
   | { kind: "update"; version: string; current: string; notes: string; busy: boolean; progress: number; error: string }
   | { kind: "whatsnew"; releases: Release[] }
   | { kind: "services"; busy: boolean; viaVpn: boolean; results: ServiceCheck[] }
-  | { kind: "text"; title: string; text: string; live: boolean };
+  | { kind: "text"; title: string; text: string };
 
 // ---------- состояние ----------
 
@@ -72,7 +72,6 @@ const st = {
   traffic: { up: 0, down: 0 },
   modal: null as Modal | null,
   toast: null as { text: string; error: boolean } | null,
-  logs: [] as string[],
   autostart: false,
   autostartBusy: false,
   tunService: false,
@@ -1284,14 +1283,32 @@ async function onAction(action: string, el: HTMLElement, ev: Event) {
     case "show-config": {
       try {
         const text = await invoke<string>("preview_config");
-        st.modal = { kind: "text", title: t("Итоговый конфиг sing-box"), text, live: false };
+        st.modal = { kind: "text", title: t("Итоговый конфиг sing-box"), text };
       } catch (e) { toast(errText(e), true); }
       return render();
     }
     case "show-logs": {
-      st.logs = await invoke<string[]>("get_logs");
-      st.modal = { kind: "text", title: t("Логи ядра"), text: st.logs.join("\n"), live: true };
-      return render();
+      const modal: Modal = { kind: "text", title: t("Логи ядра"), text: "" };
+      st.modal = modal;
+      render();
+      const refreshLogs = async () => {
+        if (st.modal !== modal) return;
+        try {
+          const text = (await invoke<string[]>("get_logs")).join("\n");
+          if (st.modal !== modal) return;
+          if (modal.text !== text) {
+            modal.text = text;
+            const pre = document.getElementById("text-pre");
+            if (pre) {
+              const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+              pre.textContent = text || t("Пусто");
+              if (atEnd) pre.scrollTop = pre.scrollHeight;
+            }
+          }
+          setTimeout(refreshLogs, 500);
+        } catch (e) { if (st.modal === modal) toast(errText(e), true); }
+      };
+      return refreshLogs();
     }
     case "open-data-dir": return invoke("open_data_dir").catch((e: unknown) => toast(errText(e), true));
     case "install-tun": return installTunService();
@@ -1507,13 +1524,6 @@ async function init() {
   applyLanguage();
   render();
 
-  await listen<string>("core-log", (e: { payload: string }) => {
-    if (st.modal?.kind === "text" && st.modal.live) {
-      st.modal.text += (st.modal.text ? "\n" : "") + e.payload;
-      const pre = document.getElementById("text-pre");
-      if (pre) { pre.textContent = st.modal.text; pre.scrollTop = pre.scrollHeight; }
-    }
-  });
   await listen("tray-toggle", () => { tunRetries = 0; toggleConnect(false, true); });
   await listen<{ code: number | null; last: string }>("core-exit", (e: { payload: { code: number | null; last: string } }) => {
     stopTraffic();

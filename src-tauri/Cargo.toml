@@ -1,6 +1,6 @@
 [package]
 name = "shredingerbox"
-version = "0.9.3"
+version = "0.9.4"
 description = "ShredingerBox - простой VPN-клиент на sing-box"
 edition = "2021"
 license = "GPL-3.0-or-later"
