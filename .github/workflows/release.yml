@@ -13,6 +13,8 @@ jobs:
   build:
     strategy:
       fail-fast: false
+      # Both targets update the same draft and latest.json.
+      max-parallel: 1
       matrix:
         include:
           - platform: windows-latest
@@ -55,6 +57,9 @@ jobs:
       - name: Зависимости npm
         run: npm ci
 
+      - name: Проверка клиента и ядра
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+
       # Раздел этой версии из CHANGELOG.md - его видно в окне «Доступна версия» и на GitHub.
       - name: Описание релиза
         shell: bash
@@ -77,7 +82,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "ShredingerBox ${{ github.ref_name }}"
           releaseBody: ${{ env.RELEASE_NOTES }}
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
 
@@ -92,3 +97,24 @@ jobs:
           ./scripts/make-portable.ps1 "${{ github.ref_name }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Проверить файлы и опубликовать релиз
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json isDraft,assets | jq -e '
+            .isDraft and
+            ([.assets[] | select(.size > 0) | .name] |
+              index("latest.json") != null and
+              index("ShredingerBox-TUN.msi") != null and
+              any(endswith("-portable.zip")) and any(endswith(".dmg")) and any(endswith(".exe")))'
+          gh release download "$TAG" --pattern latest.json
+          jq -e '.platforms | has("windows-x86_64") and has("darwin-aarch64")' latest.json
+          gh release edit "$TAG" --draft=false

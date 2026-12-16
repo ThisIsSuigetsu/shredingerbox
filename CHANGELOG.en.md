@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.5
+
+- Removing the active server switches the VPN to a remaining server. Removing the last server disconnects the VPN.
+- Subscription refreshes respect changes made during downloads. A late response can no longer bring back a deleted subscription.
+- The client checks the new configuration before stopping the VPN. If startup fails, it tries to restore the previous connection.
+- Settings are saved through a temporary file. The client loads a backup if the main file is damaged.
+- Disconnecting restores previous system proxy settings. On macOS, the client cancels the switch if the system proxy requires authentication.
+- Ping checks run for up to eight servers at a time and update in place. Traffic statistics are written to disk less often.
+
 ## 0.9.4
 
 - Updated sing-box to 1.14.9. If you use the Windows TUN service, open Settings and select Install service to update it.

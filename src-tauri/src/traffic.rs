@@ -21,6 +21,7 @@ type Book = BTreeMap<String, HashMap<String, Usage>>;
 pub struct Traffic {
     path: PathBuf,
     book: Mutex<Book>,
+    saving: Mutex<()>,
 }
 
 /// Текущий месяц по местному времени: счётчик обнуляется 1-го числа.
@@ -34,12 +35,13 @@ impl Traffic {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Self { path, book: Mutex::new(book) }
+        Self { path, book: Mutex::new(book), saving: Mutex::new(()) }
     }
 
-    pub fn save(&self) {
-        let text = serde_json::to_string_pretty(&*self.book.lock().unwrap()).unwrap_or_default();
-        let _ = std::fs::write(&self.path, text);
+    pub fn save(&self) -> bool {
+        let _writer = self.saving.lock().unwrap();
+        let snapshot = self.book.lock().unwrap().clone();
+        serde_json::to_vec(&snapshot).is_ok_and(|bytes| crate::settings::atomic_write(&self.path, &bytes).is_ok())
     }
 
     fn add(&self, month: &str, server: &str, up: u64, down: u64) {
@@ -76,12 +78,12 @@ struct Connection {
 
 /// Сколько байтов прибавилось у каждого сервера с прошлого опроса.
 /// `last` - что мы видели у каждого соединения в прошлый раз; закрытые соединения из него убираются.
-fn deltas(conns: &[Connection], last: &mut HashMap<String, (u64, u64)>) -> HashMap<String, Usage> {
+fn deltas(conns: Vec<Connection>, last: &mut HashMap<String, (u64, u64)>) -> HashMap<String, Usage> {
     let mut out: HashMap<String, Usage> = HashMap::new();
     let mut seen = HashMap::with_capacity(conns.len());
     for c in conns {
         let (prev_up, prev_down) = last.get(&c.id).copied().unwrap_or((0, 0));
-        seen.insert(c.id.clone(), (c.upload, c.download));
+        seen.insert(c.id, (c.upload, c.download));
         let Some(server) = c.chains.first().and_then(|t| t.strip_prefix("srv-")) else { continue };
         let usage = out.entry(server.to_string()).or_default();
         usage.up += c.upload.saturating_sub(prev_up);
@@ -100,6 +102,7 @@ pub fn spawn_counter(app: AppHandle, generation: u64, api_port: u16, secret: Str
         let url = format!("http://127.0.0.1:{api_port}/connections");
         let mut last = HashMap::new();
         let mut ticks = 0u32;
+        let mut dirty = false;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let state = app.state::<crate::AppState>();
@@ -107,18 +110,26 @@ pub fn spawn_counter(app: AppHandle, generation: u64, api_port: u16, secret: Str
                 break;
             }
             let Ok(resp) = client.get(&url).bearer_auth(&secret).send().await else { continue };
-            let Ok(text) = resp.text().await else { continue };
-            let Ok(conns) = serde_json::from_str::<Connections>(&text) else { continue };
+            let Ok(bytes) = resp.bytes().await else { continue };
+            let Ok(conns) = serde_json::from_slice::<Connections>(&bytes) else { continue };
+            if state.core.generation() != generation { break; }
             let month = current_month();
-            for (server, u) in deltas(&conns.connections, &mut last) {
-                state.traffic.add(&month, &server, u.up, u.down);
+            for (server, u) in deltas(conns.connections, &mut last) {
+                if u.up != 0 || u.down != 0 {
+                    state.traffic.add(&month, &server, u.up, u.down);
+                    dirty = true;
+                }
             }
             ticks += 1;
-            if ticks % 30 == 0 {
-                state.traffic.save();
+            if ticks % 30 == 0 && dirty {
+                let handle = app.clone();
+                let saved = tauri::async_runtime::spawn_blocking(move || handle.state::<crate::AppState>().traffic.save()).await;
+                dirty = !matches!(saved, Ok(true));
             }
         }
-        app.state::<crate::AppState>().traffic.save();
+        if dirty {
+            let _ = tauri::async_runtime::spawn_blocking(move || app.state::<crate::AppState>().traffic.save()).await;
+        }
     });
 }
 
@@ -133,11 +144,11 @@ mod tests {
     #[test]
     fn counts_growth_per_server_and_skips_direct() {
         let mut last = HashMap::new();
-        let first = deltas(&[conn("a", 10, 100, "srv-x"), conn("b", 5, 50, "direct")], &mut last);
+        let first = deltas(vec![conn("a", 10, 100, "srv-x"), conn("b", 5, 50, "direct")], &mut last);
         assert_eq!(first["x"], Usage { up: 10, down: 100 });
         assert!(!first.contains_key("direct"));
         // «a» выросло, «c» новое на том же сервере, «b» закрылось.
-        let second = deltas(&[conn("a", 15, 400, "srv-x"), conn("c", 1, 2, "srv-x")], &mut last);
+        let second = deltas(vec![conn("a", 15, 400, "srv-x"), conn("c", 1, 2, "srv-x")], &mut last);
         assert_eq!(second["x"], Usage { up: 6, down: 302 });
         assert!(!last.contains_key("b"));
     }

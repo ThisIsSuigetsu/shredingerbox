@@ -4,10 +4,11 @@ use crate::config::{self, CoreParams};
 use crate::i18n::tr;
 use crate::links;
 use crate::settings::{Mode, Settings};
+#[cfg(windows)]
 use crate::system;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -35,13 +36,13 @@ pub struct Core {
     child: Mutex<Option<CommandChild>>,
     #[cfg(windows)]
     windows_tun: Mutex<Option<windows_tun::Session>>,
-    starts: tokio::sync::Mutex<()>,
+    cleanup: Mutex<()>,
     root: Mutex<Option<RootCore>>,
     /// Номер запуска: чтобы событие «процесс завершился» от старого запуска
     /// не сбросило состояние нового (при переподключении).
     generation: AtomicU64,
     mode: Mutex<Option<Mode>>,
-    proxy_set: AtomicBool,
+    proxy: Mutex<Option<crate::proxy::Proxy>>,
     /// Когда в последний раз остановился TUN: Windows нужно время, чтобы удалить адаптер.
     tun_stopped_at: Mutex<Option<Instant>>,
     logs: Mutex<VecDeque<String>>,
@@ -61,11 +62,11 @@ impl Core {
             child: Mutex::new(None),
             #[cfg(windows)]
             windows_tun: Mutex::new(None),
-            starts: tokio::sync::Mutex::new(()),
+            cleanup: Mutex::new(()),
             root: Mutex::new(None),
             generation: AtomicU64::new(0),
             mode: Mutex::new(None),
-            proxy_set: AtomicBool::new(false),
+            proxy: Mutex::new(None),
             tun_stopped_at: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
             api_port: 9097,
@@ -123,38 +124,30 @@ impl Core {
         serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())
     }
 
-    pub fn write_config(&self, settings: &Settings, data_dir: &Path) -> Result<String, String> {
-        let text = Self::render_config(settings, &CoreParams { api_port: self.api_port, secret: self.secret.clone() })?;
-        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-        let path = data_dir.join("config.json");
-        std::fs::write(&path, &text).map_err(|e| e.to_string())?;
-        Ok(text)
+    pub fn preview(&self, settings: &Settings) -> Result<String, String> {
+        Self::render_config(settings, &CoreParams { api_port: self.api_port, secret: self.secret.clone() })
+    }
+
+    pub async fn stop_async(app: &AppHandle) -> Result<(), String> {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || handle.state::<crate::AppState>().core.stop())
+            .await.map_err(|e| e.to_string())
     }
 
     pub async fn start(&self, app: &AppHandle, settings: &Settings, data_dir: &Path, _allow_windows_prompt: bool) -> Result<(), String> {
-        let _start = self.starts.lock().await;
-        self.stop();
-        #[cfg(windows)]
-        let generation = self.generation();
-
         if settings.mode == Mode::Tun && !crate::settings::TUN_AVAILABLE {
-            return Err(tr("Режим TUN недоступен на этой системе - включи «Прокси»", "TUN mode is not available on this system - switch to Proxy").into());
+            return Err(tr("Режим TUN недоступен на этой системе", "TUN mode is unavailable").into());
         }
-
-        // Если TUN только что остановился, ждём, пока Windows удалит старый адаптер,
-        // иначе новый не создастся («configure tun interface: file not found»).
-        if settings.mode == Mode::Tun {
-            let stopped_at = *self.tun_stopped_at.lock().unwrap();
-            if let Some(t) = stopped_at {
-                let wait = Duration::from_millis(2000).saturating_sub(t.elapsed());
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
-            }
-        }
-
-        self.write_config(settings, data_dir)?;
-        let cfg_path = data_dir.join("config.json").to_string_lossy().to_string();
+        let text = self.preview(settings)?;
+        let folder = data_dir.to_owned();
+        let candidate = tauri::async_runtime::spawn_blocking(move || -> std::io::Result<_> {
+            use std::io::Write;
+            std::fs::create_dir_all(&folder)?;
+            let mut file = tempfile::Builder::new().suffix(".json").tempfile_in(folder)?;
+            file.write_all(text.as_bytes())?;
+            Ok(file.into_temp_path())
+        }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let cfg_path = candidate.to_string_lossy().to_string();
         let dir = data_dir.to_string_lossy().to_string();
 
         // Сначала просим ядро проверить конфиг - так ошибка будет понятной.
@@ -171,7 +164,26 @@ impl Core {
             return Err(format!("{}: {}", tr("Ядро отклонило конфиг", "The core rejected the config"), err.trim()));
         }
 
-        // macOS: TUN требует root - запускаем ядро через системное окно пароля.
+        Self::stop_async(app).await?;
+        #[cfg(windows)]
+        let generation = self.generation();
+
+        // Если TUN только что остановился, ждём, пока Windows удалит старый адаптер,
+        // иначе новый не создастся («configure tun interface: file not found»).
+        if settings.mode == Mode::Tun {
+            let stopped_at = *self.tun_stopped_at.lock().unwrap();
+            if let Some(t) = stopped_at {
+                let wait = Duration::from_millis(2000).saturating_sub(t.elapsed());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+
+        let path = data_dir.join("config.json");
+        candidate.persist(&path).map_err(|e| e.to_string())?;
+        let cfg_path = path.to_string_lossy().to_string();
+
         #[cfg(windows)]
         if settings.mode == Mode::Tun && !system::is_elevated() {
             return windows_tun::start(app, self, settings, generation, _allow_windows_prompt).await;
@@ -184,7 +196,7 @@ impl Core {
             *self.mode.lock().unwrap() = Some(settings.mode);
             mac_tun::watch(app.clone(), gen, data_dir.to_path_buf());
             crate::traffic::spawn_counter(app.clone(), gen, self.api_port, self.secret.clone());
-            return Ok(());
+            return self.wait_ready(gen).await;
         }
 
         let (mut rx, child) = app
@@ -198,15 +210,6 @@ impl Core {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self.child.lock().unwrap() = Some(child);
         *self.mode.lock().unwrap() = Some(settings.mode);
-
-        if settings.mode == Mode::Proxy {
-            // Без системного прокси трафик в ядро не пойдёт - тогда и ядро не держим.
-            if let Err(e) = system::set_system_proxy(settings.advanced.mixed_port) {
-                self.stop();
-                return Err(e);
-            }
-            self.proxy_set.store(true, Ordering::SeqCst);
-        }
 
         let app2 = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -223,8 +226,7 @@ impl Core {
                     }
                     CommandEvent::Terminated(payload) => {
                         let state = app2.state::<crate::AppState>();
-                        if state.core.generation.load(Ordering::SeqCst) == gen {
-                            state.core.mark_stopped();
+                        if state.core.finish_if_current(gen) {
                             // Ядро упало само - иконки меняем сразу, даже если окно спрятано.
                             crate::update_indicators(&app2);
                             let _ = app2.emit(
@@ -238,25 +240,66 @@ impl Core {
                 }
             }
         });
-        crate::traffic::spawn_counter(app.clone(), gen, self.api_port, self.secret.clone());
+        self.wait_ready(gen).await?;
+        if settings.mode == Mode::Proxy {
+            // Без системного прокси трафик в ядро не пойдёт - тогда и ядро не держим.
+            let port = settings.advanced.mixed_port;
+            let installed = tauri::async_runtime::spawn_blocking(move || crate::proxy::Proxy::install(port))
+                .await.map_err(|e| e.to_string()).and_then(|result| result);
+            match installed {
+                Ok(proxy) => {
+                    let mut slot = self.proxy.lock().unwrap();
+                    if self.generation() != gen { return Err(tr("Ядро остановилось", "Core stopped").into()); }
+                    *slot = Some(proxy);
+                }
+                Err(e) => {
+                    self.stop();
+                    return Err(e);
+                }
+            }
+        }
 
+        crate::traffic::spawn_counter(app.clone(), gen, self.api_port, self.secret.clone());
         Ok(())
+    }
+
+    async fn wait_ready(&self, generation: u64) -> Result<(), String> {
+        let client = crate::api_client().ok_or("HTTP client unavailable")?;
+        let url = format!("http://127.0.0.1:{}/version", self.api_port);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while self.generation() == generation && Instant::now() < deadline {
+            if client.get(&url).bearer_auth(&self.secret).timeout(Duration::from_millis(500))
+                .send().await.is_ok_and(|r| r.status().is_success()) && self.generation() == generation {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if self.generation() == generation { self.stop(); }
+        Err(tr("Ядро не запустилось", "Core startup failed").into())
+    }
+
+    fn finish_if_current(&self, generation: u64) -> bool {
+        let _cleanup = self.cleanup.lock().unwrap();
+        if self.generation() != generation { return false; }
+        self.mark_stopped();
+        true
     }
 
     /// Сбросить состояние после остановки процесса (без убийства - он уже мёртв).
     fn mark_stopped(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.child.lock().unwrap().take();
         self.root.lock().unwrap().take();
         let was_tun = self.mode.lock().unwrap().take() == Some(Mode::Tun);
         if was_tun {
             *self.tun_stopped_at.lock().unwrap() = Some(Instant::now());
         }
-        if self.proxy_set.swap(false, Ordering::SeqCst) {
-            let _ = system::clear_system_proxy();
-        }
+        let proxy = self.proxy.lock().unwrap().take();
+        drop(proxy);
     }
 
     pub fn stop(&self) {
+        let _cleanup = self.cleanup.lock().unwrap();
         // Новый номер запуска: событие Terminated от убитого процесса будет проигнорировано.
         self.generation.fetch_add(1, Ordering::SeqCst);
         #[cfg(windows)]
@@ -283,124 +326,4 @@ impl Core {
 
 /// TUN на macOS: ядро работает от root, пока жив клиент и нет файла tun.stop.
 #[cfg(target_os = "macos")]
-mod mac_tun {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
-    use std::time::Duration;
-    use tauri::{AppHandle, Emitter, Manager};
-
-    /// Строка в одинарных кавычках для sh.
-    fn sh(s: &str) -> String {
-        format!("'{}'", s.replace('\'', r"'\''"))
-    }
-
-    /// Строка для AppleScript в двойных кавычках.
-    fn applescript(s: &str) -> String {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-    }
-
-    /// Показывает окно пароля администратора и запускает ядро от root.
-    /// Возвращает, когда ядро стартовало, или ошибку, если пароль не ввели.
-    pub async fn spawn(cfg: &str, data_dir: &Path) -> Result<Child, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let sing_box = exe.parent().ok_or(crate::i18n::tr("Не найдена папка программы", "Program folder not found"))?.join("sing-box");
-        // У ядра от root своя рабочая папка: его cache.db принадлежит root,
-        // и ядро в режиме «Прокси» (от пользователя) не смогло бы его открыть.
-        let work = data_dir.join("tun");
-        let (log, pid, stop) = (data_dir.join("tun.log"), data_dir.join("tun.pid"), data_dir.join("tun.stop"));
-        let _ = std::fs::remove_file(&stop);
-        let _ = std::fs::remove_file(&pid);
-        let p = |x: &Path| sh(&x.to_string_lossy());
-        let script = format!(
-            "mkdir -p {work}; {sb} run --disable-color -c {cfg} -D {work} > {log} 2>&1 & core=$!; echo $core > {pid}; \
-             while kill -0 $core 2>/dev/null; do \
-             if [ -e {stop} ] || ! kill -0 {app} 2>/dev/null; then kill $core; fi; sleep 1; done; \
-             rm -f {pid} {stop}",
-            work = p(&work),
-            sb = p(&sing_box),
-            cfg = sh(cfg),
-            log = p(&log),
-            pid = p(&pid),
-            stop = p(&stop),
-            app = std::process::id(),
-        );
-        let mut child = Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(format!("do shell script {} with administrator privileges", applescript(&script)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", crate::i18n::tr("Не удалось запросить права администратора", "Could not request administrator rights")))?;
-        // Ждём, пока введут пароль и ядро запишет свой pid, или пока osascript не завершится.
-        for _ in 0..1500 {
-            if pid.exists() {
-                return Ok(child);
-            }
-            if let Ok(Some(_)) = child.try_wait() {
-                let mut err = String::new();
-                if let Some(mut e) = child.stderr.take() {
-                    let _ = e.read_to_string(&mut err);
-                }
-                if err.contains("-128") {
-                    return Err(crate::i18n::tr(
-                        "Подключение отменено: для TUN macOS спрашивает пароль администратора. Без пароля работает режим «Прокси».",
-                        "Connection cancelled: macOS asks for the administrator password for TUN. Proxy mode works without it.",
-                    )
-                    .into());
-                }
-                let last = std::fs::read_to_string(&log).unwrap_or_default();
-                let last = last.lines().last().unwrap_or(err.trim()).to_string();
-                return Err(format!("{}: {last}", crate::i18n::tr("Ядро не запустилось", "The core did not start")));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        Err(crate::i18n::tr(
-            "Пароль администратора так и не ввели - подключение отменено",
-            "The administrator password was not entered - connection cancelled",
-        )
-        .into())
-    }
-
-    /// Читает tun.log для окна логов и замечает, когда ядро остановилось само.
-    pub fn watch(app: AppHandle, generation: u64, data_dir: PathBuf) {
-        std::thread::spawn(move || {
-            let log = data_dir.join("tun.log");
-            let mut pos = 0u64;
-            let mut last = String::new();
-            loop {
-                std::thread::sleep(Duration::from_millis(500));
-                let state = app.state::<crate::AppState>();
-                if let Ok(mut f) = std::fs::File::open(&log) {
-                    let mut text = String::new();
-                    if f.seek(SeekFrom::Start(pos)).is_ok() && f.read_to_string(&mut text).is_ok() {
-                        pos += text.len() as u64;
-                        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                            last = line.to_string();
-                            state.core.push_log(line.to_string());
-                        }
-                    }
-                }
-                if state.core.generation() != generation {
-                    break;
-                }
-                let exited = state
-                    .core
-                    .root
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .map_or(true, |r| matches!(r.child.try_wait(), Ok(Some(_))));
-                if exited {
-                    if state.core.generation() == generation {
-                        state.core.mark_stopped();
-                        crate::update_indicators(&app);
-                        let _ = app.emit("core-exit", serde_json::json!({ "code": null, "last": last }));
-                    }
-                    break;
-                }
-            }
-        });
-    }
-}
+mod mac_tun;

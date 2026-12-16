@@ -239,25 +239,54 @@ pub struct Settings {
     pub seen_version: Option<String>,
 }
 
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 impl Settings {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+
     pub fn load(path: &Path) -> Self {
-        let mut s: Self = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        // TUN, сохранённый на системе, где его нет, - на «Прокси».
-        if !TUN_AVAILABLE {
-            s.mode = Mode::Proxy;
-        }
+        let mut s = std::fs::read(path).ok().and_then(|b| Self::decode(&b))
+            .or_else(|| {
+                let backup = std::fs::read(path.with_extension("json.bak")).ok()?;
+                let recovered = Self::decode(&backup)?;
+                let _ = atomic_write(path, &backup);
+                Some(recovered)
+            }).unwrap_or_default();
+        if !TUN_AVAILABLE { s.mode = Mode::Proxy; }
+        s.normalize_selection();
         s
     }
 
+    pub fn normalize_selection(&mut self) {
+        self.selected = self.selected_server().map(|srv| srv.id.clone());
+        if self.selected.is_none() { self.auto_server = false; }
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let backup = path.with_extension("json.bak");
+        let previous = match std::fs::read(path) {
+            Ok(raw) if Self::decode(&raw).is_some() => raw,
+            Ok(raw) => {
+                atomic_write(&path.with_extension("json.damaged"), &raw).map_err(|e| e.to_string())?;
+                bytes.clone()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bytes.clone(),
+            Err(e) => return Err(e.to_string()),
+        };
+        atomic_write(&backup, &previous).map_err(|e| e.to_string())?;
+        atomic_write(path, &bytes).map_err(|e| e.to_string())
     }
 
     /// Выбранный сервер, а если выбор потерялся - первый из списка.
@@ -272,6 +301,21 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovers_last_valid_profile_after_interrupted_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut profile = Settings::default();
+        profile.general.theme = "dark".into();
+        profile.save(&path).unwrap();
+        let original = profile.clone();
+        profile.general.theme = "light".into();
+        profile.save(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(Settings::load(&path), original);
+        assert_eq!(Settings::decode(&std::fs::read(path).unwrap()), Some(original));
+    }
 
     #[test]
     fn old_reminder_keeps_friends_text_new_install_is_off() {

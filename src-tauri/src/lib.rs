@@ -1,8 +1,15 @@
 mod config;
+mod connection;
+mod subscriptions;
+#[cfg(test)]
+use subscriptions::{parse_title, parse_userinfo};
+#[cfg(test)]
+use connection::affects_core;
 mod core;
 mod i18n;
 mod links;
 mod presets;
+mod proxy;
 mod settings;
 mod system;
 mod traffic;
@@ -25,6 +32,10 @@ pub struct Launch {
 }
 
 pub struct AppState {
+    changes: tokio::sync::Mutex<()>,
+    refreshing: tokio::sync::Mutex<()>,
+    ping_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    ping_request: std::sync::atomic::AtomicU64,
     pub settings: Mutex<Settings>,
     pub core: core::Core,
     pub data_dir: PathBuf,
@@ -84,9 +95,12 @@ impl AppState {
         self.settings.lock().unwrap().clone()
     }
 
-    fn store(&self, s: Settings) -> Result<(), String> {
-        s.save(&self.data_dir.join("settings.json"))?;
-        *self.settings.lock().unwrap() = s;
+    async fn store(&self, s: Settings) -> Result<(), String> {
+        let path = self.data_dir.join("settings.json");
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            s.save(&path).map(|_| s)
+        }).await.map_err(|e| e.to_string())??;
+        *self.settings.lock().unwrap() = saved;
         Ok(())
     }
 
@@ -109,7 +123,7 @@ impl AppState {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Status {
     running: bool,
     mode: Mode,
@@ -179,11 +193,11 @@ fn api_client() -> Option<reqwest::Client> {
 }
 
 /// Реальная задержка через конкретный сервер: ядро делает запрос к generate_204.
-async fn url_test(api_port: u16, secret: &str, tag: &str) -> Option<u64> {
+async fn url_test(client: &reqwest::Client, api_port: u16, secret: &str, tag: &str) -> Option<u64> {
     let url = format!(
         "http://127.0.0.1:{api_port}/proxies/{tag}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000"
     );
-    let text = api_client()?.get(url).bearer_auth(secret).send().await.ok()?.text().await.ok()?;
+    let text = client.get(url).bearer_auth(secret).send().await.ok()?.text().await.ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value["delay"].as_u64()
 }
@@ -213,135 +227,6 @@ fn show_main(app: &AppHandle) {
 fn new_id() -> String {
     use rand::Rng;
     format!("{:08x}", rand::thread_rng().gen::<u32>())
-}
-
-async fn restart_if_running(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    if state.core.is_running() {
-        let s = state.snapshot();
-        state.core.start(app, &s, &state.data_dir, true).await?;
-    }
-    Ok(())
-}
-
-/// Что пришло по ссылке подписки: ключи, трафик и срок, название от панели.
-struct Fetched {
-    links: Vec<String>,
-    info: Option<settings::SubInfo>,
-    title: Option<String>,
-}
-
-/// «upload=1; download=2; total=3; expire=1700000000» → трафик и срок подписки.
-fn parse_userinfo(header: &str) -> Option<settings::SubInfo> {
-    let mut info = settings::SubInfo::default();
-    let mut any = false;
-    for part in header.split(';') {
-        let Some((k, v)) = part.split_once('=') else { continue };
-        let Ok(n) = v.trim().parse::<f64>() else { continue };
-        let n = n.max(0.0) as u64;
-        any = true;
-        match k.trim().to_ascii_lowercase().as_str() {
-            "upload" => info.upload = n,
-            "download" => info.download = n,
-            "total" => info.total = n,
-            "expire" => info.expire = (n > 0).then_some(n),
-            _ => {}
-        }
-    }
-    any.then_some(info)
-}
-
-/// Заголовок profile-title: «base64:…» или обычный текст.
-fn parse_title(header: &str) -> Option<String> {
-    use base64::Engine;
-    let raw = header.trim();
-    let text = match raw.strip_prefix("base64:") {
-        Some(b) => String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()?).ok()?,
-        None => raw.to_string(),
-    };
-    let text: String = text.trim().chars().take(60).collect();
-    (!text.is_empty()).then_some(text)
-}
-
-/// Название по умолчанию - его можно заменить названием от панели.
-fn default_sub_name(name: &str) -> bool {
-    name == "Подписка" || name == "Subscription"
-}
-
-/// Записать в подписку свежие трафик, срок, название и время обновления.
-fn apply_fetched(s: &mut Settings, url: &str, f: &Fetched) {
-    if let Some(sub) = s.subscriptions.iter_mut().find(|sub| sub.url == url) {
-        sub.updated = Some(now_secs());
-        sub.info = f.info.clone();
-        if let Some(title) = &f.title {
-            if default_sub_name(&sub.name) {
-                sub.name = title.clone();
-            }
-        }
-    }
-}
-
-async fn fetch_subscription(url: &str, user_agent: &str) -> Result<Fetched, String> {
-    let ua = if user_agent.trim().is_empty() {
-        format!("ShredingerBox/{}", env!("CARGO_PKG_VERSION"))
-    } else {
-        user_agent.trim().to_string()
-    };
-    let client = reqwest::Client::builder()
-        .user_agent(ua)
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("{}: {e}", tr("Подписка не загрузилась", "Subscription failed to load")))?
-        .error_for_status()
-        .map_err(|e| format!("{}: {e}", tr("Сервер подписки ответил ошибкой", "Subscription server returned an error")))?;
-    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let info = header("subscription-userinfo").as_deref().and_then(parse_userinfo);
-    let title = header("profile-title").as_deref().and_then(parse_title);
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let links = links::parse_subscription_body(&body);
-    if links.is_empty() {
-        return Err(tr(
-            "В подписке не нашлось ни одного поддерживаемого сервера",
-            "The subscription has no supported servers",
-        )
-        .into());
-    }
-    Ok(Fetched { links, info, title })
-}
-
-/// Заменить серверы одной подписки свежим списком.
-/// Сервер с тем же ключом сохраняет id - на нём держится счётчик трафика за месяц.
-fn merge_subscription(s: &mut Settings, url: &str, links_list: Vec<String>) {
-    let old_selected_link = s.selected_server().map(|srv| srv.link.clone());
-    let mut old_ids: std::collections::HashMap<String, String> = s
-        .servers
-        .iter()
-        .filter(|srv| srv.subscription.as_deref() == Some(url))
-        .map(|srv| (srv.link.clone(), srv.id.clone()))
-        .collect();
-    s.servers.retain(|srv| srv.subscription.as_deref() != Some(url));
-    for link in links_list {
-        if let Ok(p) = links::parse(&link) {
-            s.servers.push(Server {
-                id: old_ids.remove(&link).unwrap_or_else(new_id),
-                name: p.name,
-                link,
-                subscription: Some(url.to_string()),
-            });
-        }
-    }
-    if let Some(link) = old_selected_link {
-        if let Some(srv) = s.servers.iter().find(|srv| srv.link == link) {
-            s.selected = Some(srv.id.clone());
-        }
-    }
-    if s.selected_server().is_some() && s.selected.is_none() {
-        s.selected = s.servers.first().map(|srv| srv.id.clone());
-    }
 }
 
 // ---------- команды для интерфейса ----------
@@ -384,14 +269,11 @@ async fn import_settings(app: AppHandle, state: State<'_, AppState>, path: Strin
     }
     let mut s: Settings = serde_json::from_value(value)
         .map_err(|e| format!("{}: {e}", tr("Файл настроек повреждён", "The settings file is damaged")))?;
+    let _change = state.changes.lock().await;
     s.seen_version = state.snapshot().seen_version;
-    if !settings::TUN_AVAILABLE {
-        s.mode = Mode::Proxy;
-    }
-    state.store(s.clone())?;
-    let restarted = restart_if_running(&app, &state).await;
-    update_indicators(&app);
-    restarted?;
+    if !settings::TUN_AVAILABLE { s.mode = Mode::Proxy; }
+    s.normalize_selection();
+    state.apply(&app, &s).await?;
     Ok(s)
 }
 
@@ -446,159 +328,6 @@ async fn check_services(state: State<'_, AppState>) -> Result<Vec<ServiceCheck>,
     Ok(out)
 }
 
-/// Меняет ли правка конфиг ядра. Язык, тема, трей, напоминание и настройки загрузки подписок
-/// его не трогают - ради них VPN не переподключаем.
-fn affects_core(old: &Settings, new: &Settings) -> bool {
-    let strip = |s: &Settings| {
-        let mut s = s.clone();
-        s.general = Default::default();
-        s.reminder = Default::default();
-        s.seen_version = None;
-        s.advanced.enabled = false;
-        s.advanced.subs_refresh_hours = 0;
-        s.advanced.sub_user_agent.clear();
-        for sub in &mut s.subscriptions {
-            sub.name.clear();
-            sub.updated = None;
-            sub.info = None;
-        }
-        s
-    };
-    strip(old) != strip(new)
-}
-
-#[tauri::command]
-async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<Status, String> {
-    let restart = affects_core(&state.snapshot(), &settings);
-    state.store(settings)?;
-    if !restart {
-        return Ok(state.status());
-    }
-    // Перезапуск сначала гасит ядро - если он не удался, VPN уже выключен.
-    let restarted = restart_if_running(&app, &state).await;
-    update_indicators(&app);
-    restarted?;
-    Ok(state.status())
-}
-
-#[tauri::command]
-async fn add_from_text(app: AppHandle, state: State<'_, AppState>, text: String) -> Result<Settings, String> {
-    let text = text.trim().to_string();
-    let mut s = state.snapshot();
-    if text.starts_with("http://") || text.starts_with("https://") {
-        let fetched = fetch_subscription(&text, &s.advanced.sub_user_agent).await?;
-        if !s.subscriptions.iter().any(|sub| sub.url == text) {
-            s.subscriptions.push(Subscription {
-                url: text.clone(),
-                name: tr("Подписка", "Subscription").into(),
-                updated: None,
-                info: None,
-            });
-        }
-        apply_fetched(&mut s, &text, &fetched);
-        merge_subscription(&mut s, &text, fetched.links);
-    } else {
-        let mut added = 0;
-        let mut first_err = None;
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            match links::parse(line) {
-                Ok(p) => {
-                    let id = new_id();
-                    if s.selected.is_none() {
-                        s.selected = Some(id.clone());
-                    }
-                    s.servers.push(Server { id, name: p.name, link: line.to_string(), subscription: None });
-                    added += 1;
-                }
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if added == 0 {
-            return Err(first_err.unwrap_or_else(|| tr("Вставь ключ или ссылку на подписку", "Paste a key or a subscription link").into()));
-        }
-    }
-    if s.selected.is_none() {
-        s.selected = s.servers.first().map(|srv| srv.id.clone());
-    }
-    state.store(s.clone())?;
-    let _ = app;
-    Ok(s)
-}
-
-/// Обновить все подписки. Одна сломанная подписка не мешает остальным; ошибка - только
-/// если не обновилась ни одна. Если серверы поменялись, а VPN включён, ядро перезапускается.
-#[tauri::command]
-async fn refresh_subscriptions(app: AppHandle, state: State<'_, AppState>) -> Result<Settings, String> {
-    let old = state.snapshot();
-    let mut s = old.clone();
-    let urls: Vec<String> = s.subscriptions.iter().map(|sub| sub.url.clone()).collect();
-    let mut first_err = None;
-    let mut ok = 0;
-    for url in &urls {
-        match fetch_subscription(url, &s.advanced.sub_user_agent).await {
-            Ok(fetched) => {
-                apply_fetched(&mut s, url, &fetched);
-                merge_subscription(&mut s, url, fetched.links);
-                ok += 1;
-            }
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    if ok == 0 {
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-    }
-    // Подписки могли поменяться, пока шла загрузка, - берём свежие настройки и меняем только подписки.
-    let mut current = state.snapshot();
-    current.subscriptions = s.subscriptions;
-    current.servers = s.servers;
-    current.selected = s.selected;
-    state.store(current.clone())?;
-    if affects_core(&old, &current) {
-        let restarted = restart_if_running(&app, &state).await;
-        update_indicators(&app);
-        restarted?;
-    }
-    Ok(current)
-}
-
-#[tauri::command]
-fn remove_server(state: State<AppState>, id: String) -> Result<Settings, String> {
-    let mut s = state.snapshot();
-    s.servers.retain(|srv| srv.id != id);
-    if s.selected.as_deref() == Some(id.as_str()) {
-        s.selected = s.servers.first().map(|srv| srv.id.clone());
-    }
-    state.store(s.clone())?;
-    Ok(s)
-}
-
-#[tauri::command]
-async fn connect(app: AppHandle, state: State<'_, AppState>, at_login: Option<bool>) -> Result<Status, String> {
-    let s = state.snapshot();
-    let started = state.core.start(&app, &s, &state.data_dir, !at_login.unwrap_or(false)).await;
-    update_indicators(&app);
-    started?;
-    Ok(state.status())
-}
-
-#[tauri::command]
-fn disconnect(app: AppHandle, state: State<AppState>) -> Status {
-    state.core.stop();
-    update_indicators(&app);
-    state.status()
-}
-
-#[tauri::command]
-fn get_status(state: State<AppState>) -> Status {
-    state.status()
-}
-
 #[tauri::command]
 fn get_traffic(state: State<AppState>) -> MonthTraffic {
     let month = traffic::current_month();
@@ -609,16 +338,27 @@ fn get_traffic(state: State<AppState>) -> MonthTraffic {
 /// через ядро (Hysteria2 тоже); без VPN - TCP-подключением (у Hysteria2 это UDP - не меряем).
 #[tauri::command]
 async fn ping_servers(state: State<'_, AppState>) -> Result<Vec<Ping>, String> {
+    use std::sync::atomic::Ordering;
+    let request = state.ping_request.fetch_add(1, Ordering::Relaxed) + 1;
+    let generation = state.core.generation();
+    let client = api_client().ok_or("HTTP client unavailable")?;
     let snapshot = state.snapshot();
     let running = state.core.is_running();
     let api_port = state.core.api_port;
     let secret = state.core.secret.clone();
     let mut tasks = vec![];
+    let limit = &state.ping_slots;
     for srv in snapshot.servers {
+        let permit = limit.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+        if state.ping_request.load(Ordering::Relaxed) != request || generation != state.core.generation() {
+            return Ok(vec![]);
+        }
+        let client = client.clone();
         let secret = secret.clone();
         tasks.push(tauri::async_runtime::spawn(async move {
+            let _permit = permit;
             if running {
-                let ms = url_test(api_port, &secret, &core::server_tag(&srv.id)).await;
+                let ms = url_test(&client, api_port, &secret, &core::server_tag(&srv.id)).await;
                 return Ping { id: srv.id, ms, udp: false, via_vpn: true };
             }
             let mut udp = false;
@@ -653,57 +393,6 @@ async fn ping_servers(state: State<'_, AppState>) -> Result<Vec<Ping>, String> {
     Ok(result)
 }
 
-/// Выбрать сервер. Если VPN включён - переключаем прямо в ядре, без перезапуска и пересоздания TUN.
-#[tauri::command]
-async fn select_server(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<Status, String> {
-    let mut s = state.snapshot();
-    let tag = if id == config::AUTO_TAG {
-        s.auto_server = true;
-        config::AUTO_TAG.to_string()
-    } else {
-        if !s.servers.iter().any(|srv| srv.id == id) {
-            return Err(tr("Сервер не найден", "Server not found").into());
-        }
-        s.auto_server = false;
-        s.selected = Some(id.clone());
-        core::server_tag(&id)
-    };
-    state.store(s)?;
-    if state.core.is_running() && !clash_select(state.core.api_port, &state.core.secret, &tag).await {
-        // Сервера нет в запущенном конфиге (добавлен после подключения) - перезапускаем.
-        let restarted = restart_if_running(&app, &state).await;
-        update_indicators(&app);
-        restarted?;
-    }
-    Ok(state.status())
-}
-
-/// Какой сервер сейчас выбрал «Авто» (id), если VPN включён.
-#[tauri::command]
-async fn auto_current(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    if !state.core.is_running() {
-        return Ok(None);
-    }
-    let url = format!("http://127.0.0.1:{}/proxies/{}", state.core.api_port, config::AUTO_TAG);
-    let Some(client) = api_client() else { return Ok(None) };
-    let Ok(resp) = client.get(url).bearer_auth(&state.core.secret).send().await else { return Ok(None) };
-    let Ok(text) = resp.text().await else { return Ok(None) };
-    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-    Ok(value["now"].as_str().and_then(|t| t.strip_prefix("srv-")).map(str::to_string))
-}
-
-#[tauri::command]
-fn remove_subscription(state: State<AppState>, url: String) -> Result<Settings, String> {
-    let mut s = state.snapshot();
-    s.subscriptions.retain(|sub| sub.url != url);
-    s.servers.retain(|srv| srv.subscription.as_deref() != Some(url.as_str()));
-    if s.selected_server().is_none() || !s.servers.iter().any(|srv| Some(&srv.id) == s.selected.as_ref()) {
-        s.selected = s.servers.first().map(|srv| srv.id.clone());
-    }
-    state.store(s.clone())?;
-    Ok(s)
-}
-
 #[tauri::command]
 fn list_processes() -> Vec<system::ProcInfo> {
     system::list_processes()
@@ -717,7 +406,7 @@ fn get_logs(state: State<AppState>) -> Vec<String> {
 #[tauri::command]
 fn preview_config(state: State<AppState>) -> Result<String, String> {
     let s = state.snapshot();
-    state.core.write_config(&s, &state.data_dir)
+    state.core.preview(&s)
 }
 
 #[tauri::command]
@@ -725,20 +414,6 @@ fn open_data_dir(state: State<AppState>) -> Result<(), String> {
     system::open_folder(&state.data_dir)
 }
 
-
-/// Переименовать подписку.
-#[tauri::command]
-fn rename_subscription(state: State<AppState>, url: String, name: String) -> Result<Settings, String> {
-    let mut s = state.snapshot();
-    let name = name.trim();
-    if let Some(sub) = s.subscriptions.iter_mut().find(|sub| sub.url == url) {
-        if !name.is_empty() {
-            sub.name = name.chars().take(60).collect();
-        }
-    }
-    state.store(s.clone())?;
-    Ok(s)
-}
 
 #[tauri::command]
 fn startup_flags(state: State<AppState>) -> Launch {
@@ -795,7 +470,8 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<()
         .unwrap()
         .take()
         .ok_or(tr("Сначала проверь обновления", "Check for updates first"))?;
-    state.core.stop();
+    let _change = state.changes.lock().await;
+    core::Core::stop_async(&app).await?;
     let _ = app.emit("update-progress", 0u64);
     let progress = app.clone();
     let mut downloaded: u64 = 0;
@@ -994,6 +670,10 @@ pub fn run() {
             system::remove_legacy_url_scheme();
 
             app.manage(AppState {
+                changes: tokio::sync::Mutex::new(()),
+                refreshing: tokio::sync::Mutex::new(()),
+                ping_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
+                ping_request: std::sync::atomic::AtomicU64::new(0),
                 settings: Mutex::new(settings),
                 core: core::Core::new(),
                 traffic: traffic::Traffic::load(data_dir.join("traffic.json")),
@@ -1031,15 +711,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
-            save_settings,
-            add_from_text,
-            refresh_subscriptions,
-            remove_server,
-            select_server,
-            remove_subscription,
-            connect,
-            disconnect,
-            get_status,
+            connection::save_settings,
+            subscriptions::add_from_text,
+            subscriptions::refresh_subscriptions,
+            subscriptions::remove_server,
+            connection::select_server,
+            subscriptions::remove_subscription,
+            connection::connect,
+            connection::disconnect,
+            connection::get_status,
             get_traffic,
             ping_servers,
             list_processes,
@@ -1060,8 +740,8 @@ pub fn run() {
             export_settings,
             import_settings,
             check_services,
-            rename_subscription,
-            auto_current
+            subscriptions::rename_subscription,
+            connection::auto_current
         ])
         .build(tauri::generate_context!())
         .expect("не удалось запустить ShredingerBox");
